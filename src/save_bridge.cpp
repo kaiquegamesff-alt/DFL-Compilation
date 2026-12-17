@@ -1,23 +1,33 @@
 #include <android/log.h>
+#include <arpa/inet.h>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fstream>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <vector>
 
 #define LOG_TAG "F16SaveBridge"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
-#include <cstdarg>
-#include <ctime>
+namespace {
+
+constexpr int kPort = 41627;
+
+std::atomic<bool> g_started{false};
+std::atomic<bool> g_running{true};
+int g_server_fd = -1;
 
 static void log_to_file(const char* level, const char* fmt, ...) {
     const char* paths[] = {
@@ -44,243 +54,256 @@ static void log_to_file(const char* level, const char* fmt, ...) {
     }
 }
 
-namespace {
-
-constexpr const char* kSaveDir =
-    "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/Save";
-constexpr const char* kSaveTourPath =
-    "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/Save/SaveTour.lua";
-constexpr const char* kSaveSeasonPath =
-    "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/Save/SaveSeason.lua";
-
-// Candidate locations where save.html may be written by the mod/game.
-const char* kSaveHtmlCandidates[] = {
-    "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/Save/save.html",
-    "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/files/save.html",
-    "/sdcard/Android/data/com.ea.gp.fifaworld/data/ux/Save/save.html",
-    "/sdcard/Android/data/com.ea.gp.fifaworld/files/save.html",
-};
-
-constexpr unsigned int kPollIntervalSeconds = 3;
-
-std::atomic<bool> g_started{false};
-std::atomic<bool> g_running{true};
-
-struct FileStamp {
-    time_t mtime = 0;
-    off_t size = -1;
-    bool valid = false;
-};
-
-FileStamp get_file_stamp(const char* path) {
+std::string find_save_file(bool is_season) {
+    const char* name = is_season ? "SaveSeason.lua" : "SaveTour.lua";
+    const char* dirs[] = {
+        "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/Save",
+        "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/data/ux/save",
+        "/sdcard/Android/data/com.ea.gp.fifaworld/data/ux/Save",
+        "/sdcard/Android/data/com.ea.gp.fifaworld/data/ux/save",
+    };
     struct stat st {};
-    FileStamp stamp;
-    if (stat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-        stamp.mtime = st.st_mtime;
-        stamp.size = st.st_size;
-        stamp.valid = true;
+    for (const char* d : dirs) {
+        std::string full = std::string(d) + "/" + name;
+        if (stat(full.c_str(), &st) == 0) return full;
     }
-    return stamp;
+    return std::string(dirs[0]) + "/" + name;
 }
 
-std::string read_text_file(const char* path) {
+std::string read_text_file(const std::string& path) {
     std::ifstream in(path, std::ios::in | std::ios::binary);
-    if (!in.is_open()) {
-        return {};
-    }
+    if (!in.is_open()) return {};
     std::ostringstream ss;
     ss << in.rdbuf();
     return ss.str();
 }
 
 bool write_file_atomic(const std::string& path, const std::string& content) {
-    if (content.empty()) {
-        return false;
-    }
-
-    // Keep one rolling backup (.bak) before overwriting an existing save.
     struct stat st {};
     if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
-        std::string bak = path + ".bak";
-        std::string prev = read_text_file(path.c_str());
+        std::string prev = read_text_file(path);
         if (!prev.empty()) {
-            std::ofstream out_bak(bak, std::ios::out | std::ios::binary | std::ios::trunc);
-            if (out_bak.is_open()) {
-                out_bak.write(prev.data(), static_cast<std::streamsize>(prev.size()));
-            }
+            std::ofstream bak(path + ".bak", std::ios::out | std::ios::binary | std::ios::trunc);
+            if (bak.is_open()) bak.write(prev.data(), static_cast<std::streamsize>(prev.size()));
         }
     }
 
-    std::string tmp_path = path + ".tmp";
-    FILE* fp = fopen(tmp_path.c_str(), "wb");
+    std::string tmp = path + ".tmp";
+    FILE* fp = fopen(tmp.c_str(), "wb");
     if (!fp) {
-        LOGE("Falha ao abrir tmp %s: %s", tmp_path.c_str(), strerror(errno));
+        log_to_file("ERR", "Falha ao abrir tmp %s: %s", tmp.c_str(), strerror(errno));
         return false;
     }
-
     size_t written = fwrite(content.data(), 1, content.size(), fp);
     fflush(fp);
     fsync(fileno(fp));
     fclose(fp);
 
     if (written != content.size()) {
-        LOGE("Escrita incompleta em %s (%zu/%zu)", tmp_path.c_str(), written, content.size());
-        unlink(tmp_path.c_str());
+        unlink(tmp.c_str());
         return false;
     }
-
-    if (rename(tmp_path.c_str(), path.c_str()) != 0) {
-        LOGE("Falha no rename %s -> %s: %s", tmp_path.c_str(), path.c_str(), strerror(errno));
-        unlink(tmp_path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
         return false;
     }
-
-    LOGI("Save atualizado: %s (%zu bytes)", path.c_str(), content.size());
     log_to_file("INFO", "Save atualizado: %s (%zu bytes)", path.c_str(), content.size());
     return true;
 }
 
-// Extracts an optional Lua block wrapped between start_tag and end_tag.
-std::string extract_between(const std::string& src,
-                            const std::string& start_tag,
-                            const std::string& end_tag) {
-    size_t start = src.find(start_tag);
-    if (start == std::string::npos) {
-        return {};
+std::string url_decode(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '+') {
+            out.push_back(' ');
+        } else if (in[i] == '%' && i + 2 < in.size() &&
+                   isxdigit(static_cast<unsigned char>(in[i + 1])) &&
+                   isxdigit(static_cast<unsigned char>(in[i + 2]))) {
+            int val = 0;
+            sscanf(in.substr(i + 1, 2).c_str(), "%x", &val);
+            out.push_back(static_cast<char>(val));
+            i += 2;
+        } else {
+            out.push_back(in[i]);
+        }
     }
-    start += start_tag.size();
-    size_t end = src.find(end_tag, start);
-    if (end == std::string::npos || end <= start) {
-        return {};
-    }
-    return src.substr(start, end - start);
+    return out;
 }
 
-// Strips simple HTML tags around copied Lua text if save.html uses <pre>/<code>/<body>.
-std::string strip_html_wrapper(const std::string& html) {
-    std::string body = extract_between(html, "<pre>", "</pre>");
-    if (body.empty()) {
-        body = extract_between(html, "<code>", "</code>");
-    }
-    if (body.empty()) {
-        body = extract_between(html, "<body>", "</body>");
-    }
-    if (body.empty()) {
-        body = html;
-    }
-
-    // Basic HTML entity unescape common in Lua output
-    auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
-        size_t pos = 0;
-        while ((pos = s.find(from, pos)) != std::string::npos) {
-            s.replace(pos, from.size(), to);
-            pos += to.size();
+std::string get_param(const std::string& query, const std::string& key) {
+    std::string needle = key + "=";
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        if (amp == std::string::npos) amp = query.size();
+        std::string pair = query.substr(pos, amp - pos);
+        if (pair.rfind(needle, 0) == 0) {
+            return url_decode(pair.substr(needle.size()));
         }
-    };
-    replace_all(body, "&lt;", "<");
-    replace_all(body, "&gt;", ">");
-    replace_all(body, "&quot;", "\"");
-    replace_all(body, "&#39;", "'");
-    replace_all(body, "&amp;", "&");
-    return body;
+        pos = amp + 1;
+    }
+    return {};
 }
 
-void sync_from_save_html(const char* html_path) {
-    std::string raw = read_text_file(html_path);
-    if (raw.empty()) {
-        LOGW("save.html vazio ou ilegível: %s", html_path);
-        return;
+std::string escape_lua_string(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\r') continue;
+        else if (c == '\n') out += "\\n";
+        else out.push_back(c);
     }
+    return out;
+}
 
-    std::string payload = strip_html_wrapper(raw);
+bool upsert_lua_entry(const std::string& path,
+                      const std::string& tour_id,
+                      const std::string& name,
+                      const std::string& code) {
+    std::string content = read_text_file(path);
+    std::string key = "[" + tour_id + "]";
+    std::string new_line = "    -- " + name + "\n    [" + tour_id + "] = \"" + escape_lua_string(code) + "\",";
 
-    // Optional explicit markers inside save.html:
-    //   -- BEGIN_SAVETOUR ... -- END_SAVETOUR
-    //   -- BEGIN_SAVESEASON ... -- END_SAVESEASON
-    std::string tour = extract_between(payload, "-- BEGIN_SAVETOUR", "-- END_SAVETOUR");
-    std::string season = extract_between(payload, "-- BEGIN_SAVESEASON", "-- END_SAVESEASON");
-
-    if (!tour.empty() || !season.empty()) {
-        if (!tour.empty()) {
-            write_file_atomic(kSaveTourPath, tour);
-        }
-        if (!season.empty()) {
-            write_file_atomic(kSaveSeasonPath, season);
-        }
-        return;
-    }
-
-    // Heuristic fallback: detect whether the payload looks like Tour or Season Lua table.
-    if (payload.find("SaveTour") != std::string::npos ||
-        payload.find("Tour") != std::string::npos) {
-        write_file_atomic(kSaveTourPath, payload);
-    } else if (payload.find("SaveSeason") != std::string::npos ||
-               payload.find("Season") != std::string::npos) {
-        write_file_atomic(kSaveSeasonPath, payload);
+    size_t pos = content.find(key);
+    if (pos != std::string::npos) {
+        // Substitui a linha existente [tourId] = "...",
+        size_t line_start = content.rfind('\n', pos);
+        line_start = (line_start == std::string::npos) ? 0 : line_start + 1;
+        size_t line_end = content.find('\n', pos);
+        if (line_end == std::string::npos) line_end = content.size();
+        content.replace(line_start, line_end - line_start,
+                        "    [" + tour_id + "] = \"" + escape_lua_string(code) + "\",");
     } else {
-        LOGI("save.html alterado (%zu bytes), mas sem marcador reconhecido (-- BEGIN_SAVETOUR / -- BEGIN_SAVESEASON).",
-             payload.size());
+        // Se não existir ainda, insere antes do último '}'
+        size_t close_brace = content.rfind('}');
+        if (close_brace != std::string::npos) {
+            content.insert(close_brace, new_line + "\n");
+        } else {
+            if (!content.empty() && content.back() != '\n') content.push_back('\n');
+            content += new_line + "\n";
+        }
     }
+    return write_file_atomic(path, content);
 }
 
-void* watcher_thread(void*) {
-    log_to_file("INFO", "Watcher iniciado (dir: %s)", kSaveDir);
-    LOGI("Watcher iniciado (dir: %s)", kSaveDir);
-
-    std::vector<FileStamp> last_stamps(
-        sizeof(kSaveHtmlCandidates) / sizeof(kSaveHtmlCandidates[0])
-    );
-
-    // Initial baseline so we don't overwrite on boot before the game writes anything.
-    for (size_t i = 0; i < last_stamps.size(); ++i) {
-        last_stamps[i] = get_file_stamp(kSaveHtmlCandidates[i]);
+void handle_client(int client_fd) {
+    std::string req;
+    req.reserve(4096);
+    char buf[4096];
+    ssize_t n;
+    while ((n = recv(client_fd, buf, sizeof(buf), 0)) > 0) {
+        req.append(buf, static_cast<size_t>(n));
+        if (req.find("\r\n\r\n") != std::string::npos || req.size() > 65536) break;
     }
+
+    size_t line_end = req.find("\r\n");
+    std::string first = (line_end == std::string::npos) ? req : req.substr(0, line_end);
+    size_t qmark = first.find('?');
+    size_t sp2 = first.find(' ', qmark == std::string::npos ? 0 : qmark);
+
+    bool ok = false;
+    std::string resp_msg = "missing params";
+
+    if (first.find("GET /save?") == 0 && qmark != std::string::npos && sp2 != std::string::npos) {
+        std::string query = first.substr(qmark + 1, sp2 - (qmark + 1));
+        std::string type = get_param(query, "type");
+        std::string tour_id = get_param(query, "tourId");
+        std::string name = get_param(query, "name");
+        std::string code = get_param(query, "code");
+
+        if (name.empty()) name = (type == "season") ? "Season" : "Torneio";
+        if (!tour_id.empty() && !code.empty()) {
+            bool is_season = (type == "season");
+            std::string target = find_save_file(is_season);
+            ok = upsert_lua_entry(target, tour_id, name, code);
+            resp_msg = ok ? "saved" : "write error";
+            log_to_file(ok ? "INFO" : "ERR",
+                        "HTTP /save type=%s id=%s name=%s ok=%d",
+                        type.c_str(), tour_id.c_str(), name.c_str(), ok ? 1 : 0);
+        }
+    }
+
+    const char* status = ok ? "200 OK" : "400 Bad Request";
+    std::ostringstream resp;
+    resp << "HTTP/1.1 " << status << "\r\n"
+         << "Access-Control-Allow-Origin: *\r\n"
+         << "Content-Type: text/plain\r\n"
+         << "Content-Length: " << resp_msg.size() << "\r\n"
+         << "Connection: close\r\n\r\n"
+         << resp_msg;
+    std::string out = resp.str();
+    send(client_fd, out.data(), out.size(), 0);
+    close(client_fd);
+}
+
+void* server_thread(void*) {
+    g_server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_server_fd < 0) {
+        log_to_file("ERR", "socket() falhou: %s", strerror(errno));
+        return nullptr;
+    }
+
+    int opt = 1;
+    setsockopt(g_server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(kPort);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    if (bind(g_server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        log_to_file("ERR", "bind(127.0.0.1:%d) falhou: %s", kPort, strerror(errno));
+        close(g_server_fd);
+        g_server_fd = -1;
+        return nullptr;
+    }
+
+    if (listen(g_server_fd, 4) != 0) {
+        log_to_file("ERR", "listen() falhou: %s", strerror(errno));
+        close(g_server_fd);
+        g_server_fd = -1;
+        return nullptr;
+    }
+
+    log_to_file("INFO", "Servidor HTTP local ativo em http://127.0.0.1:%d/save", kPort);
 
     while (g_running.load(std::memory_order_relaxed)) {
-        sleep(kPollIntervalSeconds);
-        for (size_t i = 0; i < last_stamps.size(); ++i) {
-            FileStamp cur = get_file_stamp(kSaveHtmlCandidates[i]);
-            if (!cur.valid) {
-                continue;
-            }
-            bool changed = !last_stamps[i].valid ||
-                           cur.mtime != last_stamps[i].mtime ||
-                           cur.size != last_stamps[i].size;
-            if (changed) {
-                LOGI("Mudança detectada em %s (size=%lld)",
-                     kSaveHtmlCandidates[i],
-                     static_cast<long long>(cur.size));
-                last_stamps[i] = cur;
-                sync_from_save_html(kSaveHtmlCandidates[i]);
-            }
+        int cfd = accept(g_server_fd, nullptr, nullptr);
+        if (cfd < 0) {
+            if (!g_running.load(std::memory_order_relaxed)) break;
+            continue;
         }
+        handle_client(cfd);
     }
 
-    LOGI("Watcher encerrado.");
+    if (g_server_fd >= 0) {
+        close(g_server_fd);
+        g_server_fd = -1;
+    }
     return nullptr;
 }
 
 }  // namespace
 
-// Executed automatically when libf16save.so is loaded via DT_NEEDED or System.loadLibrary.
 __attribute__((constructor))
 static void f16save_init() {
-    log_to_file("INFO", "Inicializando libf16save.so (armeabi-v7a)...");
     bool expected = false;
-    if (!g_started.compare_exchange_strong(expected, true)) {
-        return;
-    }
+    if (!g_started.compare_exchange_strong(expected, true)) return;
 
-    LOGI("Inicializando libf16save.so (armeabi-v7a)...");
+    log_to_file("INFO", "Inicializando libf16save.so (HTTP bridge)...");
     pthread_t th {};
-    if (pthread_create(&th, nullptr, watcher_thread, nullptr) == 0) {
+    if (pthread_create(&th, nullptr, server_thread, nullptr) == 0) {
         pthread_detach(th);
     } else {
-        LOGE("Falha ao criar thread watcher: %s", strerror(errno));
+        log_to_file("ERR", "pthread_create falhou: %s", strerror(errno));
     }
 }
 
 __attribute__((destructor))
 static void f16save_fini() {
     g_running.store(false, std::memory_order_relaxed);
+    if (g_server_fd >= 0) shutdown(g_server_fd, SHUT_RDWR);
 }
