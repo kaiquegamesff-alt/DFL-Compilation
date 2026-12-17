@@ -16,8 +16,3 @@ target_compile_options(f16save PRIVATE
     -Wextra
     -fvisibility=hidden
 )
-
-target_link_libraries(f16save
-    ${log-lib}
-    pthread
-)
