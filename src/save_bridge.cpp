@@ -16,6 +16,34 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
+#include <cstdarg>
+#include <ctime>
+
+static void log_to_file(const char* level, const char* fmt, ...) {
+    const char* paths[] = {
+        "/storage/emulated/0/Android/data/com.ea.gp.fifaworld/files/f16save.log",
+        "/sdcard/Android/data/com.ea.gp.fifaworld/files/f16save.log",
+    };
+
+    char msg[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+
+    for (const char* p : paths) {
+        FILE* fp = fopen(p, "a");
+        if (!fp) continue;
+        time_t now = time(nullptr);
+        struct tm tm_buf {};
+        localtime_r(&now, &tm_buf);
+        fprintf(fp, "[%02d:%02d:%02d][%s] %s\n",
+                tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, level, msg);
+        fclose(fp);
+        break;
+    }
+}
+
 namespace {
 
 constexpr const char* kSaveDir =
