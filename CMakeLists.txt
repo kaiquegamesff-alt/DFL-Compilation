@@ -8,7 +8,9 @@ add_library(f16save SHARED
     src/save_bridge.cpp
 )
 
-find_library(log-lib log)
+target_link_libraries(f16save
+    log
+)
 
 target_compile_options(f16save PRIVATE
     -O2
