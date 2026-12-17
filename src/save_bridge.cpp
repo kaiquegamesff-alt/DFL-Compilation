@@ -136,6 +136,7 @@ bool write_file_atomic(const std::string& path, const std::string& content) {
     }
 
     LOGI("Save atualizado: %s (%zu bytes)", path.c_str(), content.size());
+    log_to_file("INFO", "Save atualizado: %s (%zu bytes)", path.c_str(), content.size());
     return true;
 }
 
@@ -223,6 +224,7 @@ void sync_from_save_html(const char* html_path) {
 }
 
 void* watcher_thread(void*) {
+    log_to_file("INFO", "Watcher iniciado (dir: %s)", kSaveDir);
     LOGI("Watcher iniciado (dir: %s)", kSaveDir);
 
     std::vector<FileStamp> last_stamps(
@@ -263,6 +265,7 @@ void* watcher_thread(void*) {
 // Executed automatically when libf16save.so is loaded via DT_NEEDED or System.loadLibrary.
 __attribute__((constructor))
 static void f16save_init() {
+    log_to_file("INFO", "Inicializando libf16save.so (armeabi-v7a)...");
     bool expected = false;
     if (!g_started.compare_exchange_strong(expected, true)) {
         return;
